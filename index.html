@@ -60,8 +60,25 @@
   input[type=number], input[type=text] { font: inherit; color: var(--text); background: #171a1f;
     border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
   input[type=number] { width: 90px; }
-  .seqline { color: var(--dim); font-size: 13px; margin: 4px 0 8px; }
   .seqstate { font-weight: 600; color: var(--warn); min-height: 1.4em; }
+  textarea { width: 100%; font: 14px/1.5 ui-monospace, Consolas, monospace; color: var(--text);
+    background: #171a1f; border: 1px solid var(--line); border-radius: 8px; padding: 10px; resize: vertical; }
+  textarea.bad { border-color: var(--danger); }
+  .steps { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 2px; }
+  .chip { background: #262a32; border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px;
+    font-size: 13px; font-variant-numeric: tabular-nums; }
+  .chip.wait { color: var(--dim); }
+  .chip.cfg { color: var(--accent); }
+  .chip.now { background: var(--warn); border-color: var(--warn); color: #1b1300; font-weight: 600; }
+  .chip.done { opacity: .45; }
+  .progmsg { font-size: 13px; color: var(--dim); min-height: 1.4em; }
+  .progmsg.err { color: var(--danger); }
+  .help { margin-top: 6px; color: var(--dim); font-size: 13px; }
+  .help summary { cursor: pointer; color: var(--text); }
+  .help table { border-collapse: collapse; margin: 6px 0; }
+  .help td { padding: 3px 12px 3px 0; vertical-align: top; }
+  code { font: 12.5px ui-monospace, Consolas, monospace; color: #cfd6e2; background: #262a32;
+    padding: 1px 5px; border-radius: 4px; }
 
   /* Console */
   .log { height: 160px; overflow-y: auto; background: #171a1f; border-radius: 8px; padding: 8px;
@@ -138,17 +155,32 @@
     </div>
   </section>
 
-  <!-- Sequence -->
+  <!-- Motion program -->
   <section class="card">
-    <h2>Automatic sequence</h2>
-    <div class="seqline">Wait 10 s &rarr; Left 3 s &rarr; Right 6 s &rarr; Forward 3 s &rarr; Backward 6 s &rarr; Stop</div>
+    <h2>Motion program</h2>
+    <textarea id="progText" spellcheck="false" rows="3">Wait 10 s → Left 3 s → Right 6 s → Forward 3 s → Backward 6 s → Stop</textarea>
+    <div class="steps" id="progSteps"></div>
+    <div class="progmsg" id="progMsg"></div>
     <div class="row">
-      <button class="primary" id="btnSeq">Run sequence</button>
-      <button id="btnAbort">Abort</button>
+      <button class="primary" id="btnRunProg" disabled>Run program</button>
+      <button id="btnAbortProg" disabled>Abort</button>
+      <span class="seqstate" id="progState"></span>
     </div>
-    <div class="seqstate" id="seqState"></div>
-    <div class="hint" style="text-align:left">Pressing any drive button or STOP also aborts the sequence.
-      Keep this page open and connected while it runs.</div>
+    <details class="help">
+      <summary>Syntax</summary>
+      <p>Separate steps with <code>→</code>, <code>-&gt;</code>, <code>;</code>, <code>,</code> or new lines. Case does not matter.</p>
+      <table>
+        <tr><td><code>Forward 3 s</code></td><td>Move forward for 3 s (also <code>Backward</code>, <code>Left</code>, <code>Right</code>)</td></tr>
+        <tr><td><code>Forward-Left 2 s</code></td><td>Diagonal move (<code>Forward-Right</code>, <code>Backward-Left</code>, <code>Backward-Right</code>)</td></tr>
+        <tr><td><code>Wait 10 s</code></td><td>Stand still (also <code>Pause</code>)</td></tr>
+        <tr><td><code>Speed 80</code></td><td>Set drive speed in rpm for the following steps</td></tr>
+        <tr><td><code>Repeat 3 { ... }</code></td><td>Repeat the steps inside the braces</td></tr>
+        <tr><td><code>Stop</code></td><td>Brake and end the program (added automatically at the end)</td></tr>
+      </table>
+      <p>Durations: <code>3 s</code>, <code>1.5s</code>, <code>500 ms</code>. Any drive button, STOP, key press,
+        switching away from this page or disconnecting aborts the program and brakes the car.
+        The firmware's built-in sequence is still available with the console command <code>seq</code>.</p>
+    </details>
   </section>
 
   <!-- Console -->
@@ -236,9 +268,11 @@ function releaseAll() {
   }
   document.querySelectorAll(".pad button.held").forEach((b) => b.classList.remove("held"));
   heldKeys.clear();
+  progHeld.clear();
 }
 
 function emergencyStop() {
+  abortProgram("STOP pressed");
   releaseAll();
   sendText("s");
 }
@@ -275,13 +309,18 @@ function disconnect() {
 }
 
 function onDisconnected() {
+  if (prog.running) {
+    prog.token.aborted = true;
+    prog.running = false;
+    setProgUI(false, "Aborted: disconnected");
+  }
   rxChar = txChar = null;
   writeQueue = Promise.resolve();
   for (const id of DIR_IDS) refCount[id] = 0;
+  progHeld.clear();
   document.querySelectorAll(".pad button.held").forEach((b) => b.classList.remove("held"));
   heldKeys.clear();
   setStatus("Disconnected", false);
-  $("seqState").textContent = "";
   log("Disconnected (car brakes automatically)", "err");
 }
 
@@ -290,6 +329,7 @@ function setStatus(text, connected) {
   $("dot").classList.toggle("on", connected);
   $("btnConnect").disabled = connected;
   $("btnDisconnect").disabled = !connected;
+  refreshRunButton();
 }
 
 // ---------- Receiving ----------
@@ -316,10 +356,10 @@ function handleLine(line) {
 
   if (line.startsWith("# SEQ")) {
     const s = line.replace("# SEQ", "").trim();
-    $("seqState").textContent = (s === "done" || s === "aborted") ? "Sequence " + s : "Running: step " + s;
+    $("progState").textContent = (s === "done" || s === "aborted") ? "Built-in sequence " + s : "Built-in sequence: step " + s;
   }
   if (line.startsWith("# STOP") || line === "# OK: s") {
-    if ($("seqState").textContent.startsWith("Running")) $("seqState").textContent = "Sequence stopped";
+    if ($("progState").textContent.startsWith("Built-in sequence:")) $("progState").textContent = "Built-in sequence stopped";
   }
 }
 
@@ -381,6 +421,7 @@ document.querySelectorAll(".pad button[data-btn]").forEach((btn) => {
   const down = (e) => {
     e.preventDefault();
     if (!rxChar) return;
+    if (prog.running) { abortProgram("drive button pressed"); return; }
     btn.setPointerCapture(e.pointerId);
     if (pointers.size === 0) { ids.forEach(pressId); btn.classList.add("held"); }
     pointers.add(e.pointerId);
@@ -404,12 +445,13 @@ const KEY_MAP = { w: 7, arrowup: 7, s: 8, arrowdown: 8, a: 5, arrowleft: 5, d: 6
 const heldKeys = new Set();
 
 document.addEventListener("keydown", (e) => {
-  if (e.target.tagName === "INPUT") return;
+  if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
   const k = e.key.toLowerCase();
   if (k === " ") { e.preventDefault(); emergencyStop(); return; }
   const id = KEY_MAP[k];
   if (!id || !rxChar) return;
   e.preventDefault();
+  if (prog.running) { if (!e.repeat) abortProgram("key pressed"); return; }
   if (e.repeat || heldKeys.has(k)) return;
   heldKeys.add(k);
   pressId(id);
@@ -422,8 +464,10 @@ document.addEventListener("keyup", (e) => {
 });
 
 // Safety: release everything when the page loses focus or is hidden
-window.addEventListener("blur", releaseAll);
-document.addEventListener("visibilitychange", () => { if (document.hidden) releaseAll(); });
+window.addEventListener("blur", () => { abortProgram("page lost focus"); releaseAll(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { abortProgram("page hidden"); releaseAll(); }
+});
 
 // ---------- Settings, sequence, console ----------
 $("spd").addEventListener("input", (e) => ($("spdVal").textContent = e.target.value + " rpm"));
@@ -432,8 +476,6 @@ $("lat").addEventListener("input", (e) => ($("latVal").textContent = parseFloat(
 $("lat").addEventListener("change", (e) => sendText("lat " + parseFloat(e.target.value).toFixed(2)));
 $("btnFault").addEventListener("click", () => sendText("r"));
 $("btnGains").addEventListener("click", () => sendText("g"));
-$("btnSeq").addEventListener("click", () => { releaseAll(); sendText("seq"); });
-$("btnAbort").addEventListener("click", () => sendText("s"));
 $("cmdForm").addEventListener("submit", (e) => {
   e.preventDefault();
   sendText($("cmdInput").value);
@@ -442,6 +484,228 @@ $("cmdForm").addEventListener("submit", (e) => {
 
 $("btnConnect").addEventListener("click", connect);
 $("btnDisconnect").addEventListener("click", disconnect);
+
+// ---------- Motion program (parsed and timed in the browser) ----------
+// Each move step holds the matching control-pad IDs for its duration; the firmware does the rest.
+const MOVES = {
+  forward: [7], fwd: [7], backward: [8], back: [8], left: [5], right: [6],
+  forwardleft: [7, 5], forwardright: [7, 6], backwardleft: [8, 5], backwardright: [8, 6],
+  backleft: [8, 5], backright: [8, 6],
+};
+const MOVE_NAMES = {
+  forward: "Forward", fwd: "Forward", backward: "Backward", back: "Backward", left: "Left", right: "Right",
+  forwardleft: "Forward-Left", forwardright: "Forward-Right", backwardleft: "Backward-Left",
+  backwardright: "Backward-Right", backleft: "Backward-Left", backright: "Backward-Right",
+};
+const MAX_STEPS = 500;
+const MAX_STEP_MS = 600000;
+
+const prog = { running: false, token: null, steps: [] };
+const progHeld = new Set();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function fmtMs(ms) {
+  return ms < 1000 ? ms + " ms" : +(ms / 1000).toFixed(2) + " s";
+}
+
+function parseDuration(str) {
+  const m = str.match(/^(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|second|seconds)?$/i);
+  if (!m) return null;
+  const v = parseFloat(m[1]);
+  return (m[2] || "s").toLowerCase() === "ms" ? v : v * 1000;
+}
+
+function tokenize(text) {
+  return text.replace(/[{}]/g, (b) => "\n" + b + "\n")
+    .split(/→|->|\n|;|,/)
+    .map((t) => t.trim().replace(/\s+/g, " "))
+    .filter((t) => t.length);
+}
+
+function parseProgram(text) {
+  const tokens = tokenize(text);
+  let i = 0;
+
+  function parseBlock(depth) {
+    const out = [];
+    while (i < tokens.length) {
+      const raw = tokens[i];
+      const t = raw.toLowerCase();
+      if (t === "}") {
+        if (depth === 0) throw new Error('Unexpected "}"');
+        i++;
+        return out;
+      }
+      if (t === "{") throw new Error('"{" must follow "Repeat N"');
+      i++;
+      let m;
+      if ((m = t.match(/^repeat (\d+)( times| x)?$/))) {
+        const n = parseInt(m[1], 10);
+        if (n < 1 || n > 100) throw new Error(`Repeat count must be 1-100: "${raw}"`);
+        if (tokens[i] !== "{") throw new Error(`Expected "{" after "${raw}"`);
+        i++;
+        const body = parseBlock(depth + 1);
+        for (let k = 0; k < n; k++) out.push(...body);
+        if (out.length > MAX_STEPS) throw new Error(`Program too long (max ${MAX_STEPS} steps after Repeat)`);
+        continue;
+      }
+      if (t === "stop") { out.push({ kind: "stop", label: "Stop" }); continue; }
+      if ((m = t.match(/^speed (\d+(?:\.\d+)?)( ?rpm)?$/))) {
+        const v = Math.round(parseFloat(m[1]));
+        if (v < 10 || v > 130) throw new Error(`Speed must be 10-130 rpm: "${raw}"`);
+        out.push({ kind: "speed", rpm: v, label: "Speed " + v });
+        continue;
+      }
+      if ((m = t.match(/^([a-z][a-z +\-]*?)\s*(\d.*)$/))) {
+        const name = m[1].replace(/[\s+\-]/g, "");
+        const ms = parseDuration(m[2].trim());
+        if (ms === null) throw new Error(`Bad duration in "${raw}" (e.g. 3 s, 1.5 s, 500 ms)`);
+        if (ms <= 0 || ms > MAX_STEP_MS) throw new Error(`Duration must be > 0 and ≤ 600 s: "${raw}"`);
+        if (name === "wait" || name === "pause") {
+          out.push({ kind: "wait", ms, label: "Wait " + fmtMs(ms) });
+          continue;
+        }
+        if (MOVES[name]) {
+          out.push({ kind: "move", ids: MOVES[name], ms, label: MOVE_NAMES[name] + " " + fmtMs(ms) });
+          continue;
+        }
+        throw new Error(`Unknown action "${m[1]}" in "${raw}"`);
+      }
+      throw new Error(`Cannot read step "${raw}" (missing duration?)`);
+    }
+    if (depth > 0) throw new Error('Missing "}"');
+    return out;
+  }
+
+  let steps = parseBlock(0);
+  let note = "";
+  const stopAt = steps.findIndex((s) => s.kind === "stop");
+  if (stopAt >= 0 && stopAt < steps.length - 1) {
+    note = ` (${steps.length - stopAt - 1} step(s) after Stop are ignored)`;
+    steps = steps.slice(0, stopAt + 1);
+  }
+  return { steps, note };
+}
+
+function updateProgramPreview() {
+  const text = $("progText").value;
+  try { localStorage.setItem("motorcarProgram", text); } catch (e) { /* storage unavailable */ }
+  const box = $("progSteps");
+  box.innerHTML = "";
+  try {
+    const { steps, note } = parseProgram(text);
+    prog.steps = steps;
+    const shown = steps.slice(0, 80);
+    shown.forEach((s) => {
+      const c = document.createElement("span");
+      c.className = "chip" + (s.kind === "wait" ? " wait" : s.kind === "speed" ? " cfg" : "");
+      c.textContent = s.label;
+      box.appendChild(c);
+    });
+    if (steps.length > shown.length) {
+      const c = document.createElement("span");
+      c.className = "chip wait";
+      c.textContent = `+${steps.length - shown.length} more`;
+      box.appendChild(c);
+    }
+    const total = steps.reduce((a, s) => a + (s.ms || 0), 0);
+    $("progMsg").className = "progmsg";
+    $("progMsg").textContent = steps.length
+      ? `${steps.length} steps, total ${fmtMs(total)}${note}`
+      : "Enter a program above.";
+    $("progText").classList.remove("bad");
+  } catch (e) {
+    prog.steps = [];
+    $("progMsg").className = "progmsg err";
+    $("progMsg").textContent = e.message;
+    $("progText").classList.add("bad");
+  }
+  refreshRunButton();
+}
+
+function refreshRunButton() {
+  $("btnRunProg").disabled = prog.running || !rxChar || prog.steps.length === 0;
+  $("btnAbortProg").disabled = !prog.running;
+  $("progText").disabled = prog.running;
+}
+
+function setProgUI(running, msg) {
+  prog.running = running;
+  if (msg !== undefined) $("progState").textContent = msg;
+  if (!running) $("progSteps").querySelectorAll(".chip.now").forEach((c) => c.classList.remove("now"));
+  refreshRunButton();
+}
+
+// Hold exactly the given pad IDs (press new ones, release the others).
+// force = release and re-press, so a speed change takes effect on an unchanged direction.
+function setProgIds(ids, force) {
+  const want = new Set(ids);
+  for (const id of [...progHeld]) {
+    if (force || !want.has(id)) { releaseId(id); progHeld.delete(id); }
+  }
+  for (const id of want) {
+    if (!progHeld.has(id)) { pressId(id); progHeld.add(id); }
+  }
+}
+
+function abortProgram(reason) {
+  if (!prog.running) return;
+  prog.token.aborted = true;
+  setProgUI(false, "Program aborted: " + reason);
+  releaseAll();
+  sendText("s");
+}
+
+async function runProgram() {
+  if (prog.running || !rxChar || !prog.steps.length) return;
+  const steps = prog.steps;
+  releaseAll();
+  const token = { aborted: false };
+  prog.token = token;
+  setProgUI(true, "Running...");
+  const chips = [...$("progSteps").querySelectorAll(".chip")];
+  chips.forEach((c) => c.classList.remove("now", "done"));
+
+  let deadline = performance.now();
+  let forceRepress = false;
+  for (let k = 0; k < steps.length; k++) {
+    if (token.aborted) return;
+    const st = steps[k];
+    if (chips[k]) chips[k].classList.add("now");
+
+    if (st.kind === "speed") {
+      sendText("spd " + st.rpm);
+      forceRepress = true;
+    } else if (st.kind === "stop") {
+      break;
+    } else {
+      if (st.kind === "wait") setProgIds([]);
+      else { setProgIds(st.ids, forceRepress); forceRepress = false; }
+      deadline += st.ms;                       // absolute deadlines: no drift between steps
+      for (;;) {
+        if (token.aborted) return;
+        const left = deadline - performance.now();
+        if (left <= 0) break;
+        $("progState").textContent = `Step ${k + 1}/${steps.length}: ${st.label} (${(left / 1000).toFixed(1)} s left)`;
+        await sleep(Math.min(100, left));
+      }
+    }
+    if (chips[k]) { chips[k].classList.remove("now"); chips[k].classList.add("done"); }
+  }
+  if (token.aborted) return;
+  setProgIds([]);
+  sendText("s");
+  setProgUI(false, "Program finished");
+}
+
+$("progText").addEventListener("input", updateProgramPreview);
+$("btnRunProg").addEventListener("click", runProgram);
+$("btnAbortProg").addEventListener("click", () => abortProgram("Abort pressed"));
+try {
+  const saved = localStorage.getItem("motorcarProgram");
+  if (saved) $("progText").value = saved;
+} catch (e) { /* storage unavailable */ }
+updateProgramPreview();
 
 // ---------- Startup ----------
 if (!navigator.bluetooth) {
