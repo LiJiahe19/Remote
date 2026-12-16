@@ -112,15 +112,15 @@
   <section class="card">
     <h2>Drive</h2>
     <div class="pad" id="pad">
-      <button class="diag" data-btn="7,5" aria-label="Forward left"><span class="arrow">&#8598;</span></button>
-      <button data-btn="7" aria-label="Forward"><span class="arrow">&#8593;</span>Forward</button>
-      <button class="diag" data-btn="7,6" aria-label="Forward right"><span class="arrow">&#8599;</span></button>
-      <button data-btn="5" aria-label="Left"><span class="arrow">&#8592;</span>Left</button>
+      <button class="diag" data-btn="fwd,left" aria-label="Forward left"><span class="arrow">&#8598;</span></button>
+      <button data-btn="fwd" aria-label="Forward"><span class="arrow">&#8593;</span>Forward</button>
+      <button class="diag" data-btn="fwd,right" aria-label="Forward right"><span class="arrow">&#8599;</span></button>
+      <button data-btn="left" aria-label="Left"><span class="arrow">&#8592;</span>Left</button>
       <button class="danger stop" id="btnStopPad">STOP</button>
-      <button data-btn="6" aria-label="Right"><span class="arrow">&#8594;</span>Right</button>
-      <button class="diag" data-btn="8,5" aria-label="Backward left"><span class="arrow">&#8601;</span></button>
-      <button data-btn="8" aria-label="Backward"><span class="arrow">&#8595;</span>Backward</button>
-      <button class="diag" data-btn="8,6" aria-label="Backward right"><span class="arrow">&#8600;</span></button>
+      <button data-btn="right" aria-label="Right"><span class="arrow">&#8594;</span>Right</button>
+      <button class="diag" data-btn="back,left" aria-label="Backward left"><span class="arrow">&#8601;</span></button>
+      <button data-btn="back" aria-label="Backward"><span class="arrow">&#8595;</span>Backward</button>
+      <button class="diag" data-btn="back,right" aria-label="Backward right"><span class="arrow">&#8600;</span></button>
     </div>
     <div class="hint">Hold to move, release to stop. Two buttons can be held together.<br>
       Keyboard: W / A / S / D or arrow keys, Space = stop.</div>
@@ -202,8 +202,10 @@ const NUS_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 const NUS_RX      = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"; // phone -> board (write)
 const NUS_TX      = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"; // board -> phone (notify)
 
-// Firmware button mapping (Bluefruit control-pad IDs)
-//   7 = forward, 8 = backward, 5 = translate left, 6 = translate right
+// Direction -> Bluefruit control-pad ID sent to the firmware.
+// This is the ONLY place the mapping is defined (pad, keyboard and programs all use it).
+// If one axis runs the wrong way, swap the two IDs of that axis (fwd/back or left/right).
+const DIR = { fwd: 5, back: 6, left: 7, right: 8 };
 const DIR_IDS = [5, 6, 7, 8];
 
 const $ = (id) => document.getElementById(id);
@@ -415,7 +417,7 @@ window.addEventListener("resize", drawChart);
 
 // ---------- Direction pad (touch + mouse, multi-touch) ----------
 document.querySelectorAll(".pad button[data-btn]").forEach((btn) => {
-  const ids = btn.dataset.btn.split(",").map(Number);
+  const ids = btn.dataset.btn.split(",").map((d) => DIR[d]);
   const pointers = new Set();
 
   const down = (e) => {
@@ -441,7 +443,10 @@ $("pad").addEventListener("contextmenu", (e) => e.preventDefault());
 $("btnStopPad").addEventListener("pointerdown", (e) => { e.preventDefault(); emergencyStop(); });
 
 // ---------- Keyboard (Windows) ----------
-const KEY_MAP = { w: 7, arrowup: 7, s: 8, arrowdown: 8, a: 5, arrowleft: 5, d: 6, arrowright: 6 };
+const KEY_MAP = {
+  w: DIR.fwd, arrowup: DIR.fwd, s: DIR.back, arrowdown: DIR.back,
+  a: DIR.left, arrowleft: DIR.left, d: DIR.right, arrowright: DIR.right,
+};
 const heldKeys = new Set();
 
 document.addEventListener("keydown", (e) => {
@@ -488,9 +493,11 @@ $("btnDisconnect").addEventListener("click", disconnect);
 // ---------- Motion program (parsed and timed in the browser) ----------
 // Each move step holds the matching control-pad IDs for its duration; the firmware does the rest.
 const MOVES = {
-  forward: [7], fwd: [7], backward: [8], back: [8], left: [5], right: [6],
-  forwardleft: [7, 5], forwardright: [7, 6], backwardleft: [8, 5], backwardright: [8, 6],
-  backleft: [8, 5], backright: [8, 6],
+  forward: [DIR.fwd], fwd: [DIR.fwd], backward: [DIR.back], back: [DIR.back],
+  left: [DIR.left], right: [DIR.right],
+  forwardleft: [DIR.fwd, DIR.left], forwardright: [DIR.fwd, DIR.right],
+  backwardleft: [DIR.back, DIR.left], backwardright: [DIR.back, DIR.right],
+  backleft: [DIR.back, DIR.left], backright: [DIR.back, DIR.right],
 };
 const MOVE_NAMES = {
   forward: "Forward", fwd: "Forward", backward: "Backward", back: "Backward", left: "Left", right: "Right",
